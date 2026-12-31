@@ -86,16 +86,18 @@
       <button id="pass" class="ghost hidden">Pas · 1 dəfə</button>
     </div>
   </section>
+  <p id="net" class="sub" style="margin:14px 0 0"></p>
 </main>
 
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 // Players talk through a public relay: phones on mobile data usually cannot reach each other directly.
-const RELAY = 'wss://broker.emqx.io:8084/mqtt';
+// Three independent ones at once, so one being blocked or down does not stop the game.
+const RELAYS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://broker-cn.emqx.io:8084/mqtt'];
 const PING = 3000, LOST = 45000;   // generous: a phone pauses the page while its owner is in another app
 
-let client, isHost = false, myId = null, code = '';
+let clients = [], isHost = false, myId = null, code = '';
 const pid = Math.random().toString(36).slice(2, 12);
 let state = null;          // what everyone sees
 const guests = new Map();  // host: relay id -> { id, seen }
@@ -176,6 +178,7 @@ function act(id, action) {
 function event(kind) { state.event = { kind, n: (state.event?.n || 0) + 1 }; }
 
 function broadcast() {
+  state.v = (state.v || 0) + 1;
   publish('down', { type:'state', state });
   render();
 }
@@ -195,28 +198,62 @@ function leave(id) {
 }
 
 // ---------- network ----------
-const topic = way => `rusruleti/v2/${code}/${way}`;
-const publish = (way, data) => client.publish(topic(way), JSON.stringify(data));
+const topic = way => `rusruleti/v3/${code}/${way}`;
 const myName = () => $('name').value.trim().slice(0, 14) || 'Oyunçu';
+const online = () => clients.filter(c => c.connected).length;
+const seenIds = new Set();   // the same message arrives once per relay
+let sent = 0, link = null;   // link: what we listen to, so it can be opened again
+
+function publish(way, data) {
+  const raw = JSON.stringify({ ...data, mid: `${pid}-${++sent}` });
+  clients.forEach(c => { if (c.connected) c.publish(topic(way), raw); });
+}
+
+function showNet() {
+  $('net').textContent = link ? `Server bağlantısı: ${online()}/${RELAYS.length}` : '';
+}
+
+function close() {
+  clients.forEach(c => c.end(true));
+  clients = [];
+}
+
+function open() {
+  close();
+  clients = RELAYS.map(url => {
+    const c = mqtt.connect(url, { reconnectPeriod: 2000, connectTimeout: 10000, keepalive: 15 });
+    c.on('connect', () => c.subscribe(topic(link.listen), () => { showNet(); link?.ready(); }));
+    c.on('close', showNet);
+    c.on('error', e => console.warn('relay', url, e.message));
+    c.on('message', (_, raw) => {
+      let d;
+      try { d = JSON.parse(raw); } catch { return; }
+      if (!d || seenIds.has(d.mid)) return;
+      seenIds.add(d.mid);
+      link?.handle(d);
+    });
+    return c;
+  });
+  showNet();
+}
 
 function fail(text) {
   $('err').textContent = text;
   $('create').disabled = $('join').disabled = false;
-  client?.end(true);
+  link = null; close(); showNet();
 }
 
-// Connects, listens on one direction of the room and calls ready() on every (re)connection.
+// Listens on one direction of the room and calls ready() on every (re)connection.
 function connect(listen, ready, handle) {
+  if (typeof mqtt === 'undefined') return fail('Oyun tam yüklənməyib. Səhifəni yeniləyin.');
   $('create').disabled = $('join').disabled = true;
-  client = mqtt.connect(RELAY, { reconnectPeriod: 2000, connectTimeout: 10000 });
-  const slow = setTimeout(() => fail('Bağlantı alınmadı, yenidən yoxlayın.'), 20000);
-  client.on('connect', () => client.subscribe(topic(listen), () => { clearTimeout(slow); ready(); }));
-  client.on('message', (_, raw) => {
-    let d;
-    try { d = JSON.parse(raw); } catch { return; }
-    if (d) handle(d);
-  });
+  link = { listen, ready, handle };
+  open();
+  setTimeout(() => { if (link && !online() && !state) fail('Heç bir serverə qoşulmaq alınmadı. İnterneti yoxlayın və ya Wi-Fi ilə sınayın.'); }, 20000);
 }
+
+// A phone that was in another app can hold connections that look open but are dead: open them again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && link) open(); });
 
 // Runs every few seconds; after the page was asleep, silence is forgiven instead of counted.
 function every(check) {
@@ -234,6 +271,7 @@ function create() {
   isHost = true; myId = 0;
   connect('up', () => {
     if (state) return broadcast();
+    $('err').textContent = '';
     state = { phase:'lobby', players:[{ id:0, name:myName(), alive:true, pass:true }], turn:0, msg:'Dostlarınızı dəvət edin.' };
     showRoom();
     every((now, slept) => {
@@ -273,10 +311,10 @@ function join() {
     const since = Date.now();
     retry = setInterval(() => {
       if (myId !== null) clearInterval(retry);
-      else if (Date.now() - since > 40000) {
+      else if (Date.now() - since > 60000) {
         clearInterval(retry); retry = null;
-        fail('Otaq tapılmadı. Kodu yoxlayın; otaq sahibinin səhifəsi açıq olmalıdır.');
-      } else hello();
+        fail(`Otaq sahibindən cavab yoxdur (server ${online()}/${RELAYS.length}). Kodu yoxlayın; otaq sahibinin səhifəsi ekranda açıq olmalıdır.`);
+      } else { hello(); $('err').textContent = 'Otaq sahibi axtarılır…'; }
     }, 2000);
   }, d => {
     if (d.to && d.to !== pid) return;
@@ -291,7 +329,7 @@ function join() {
           state.phase = 'closed'; state.msg = 'Otaq sahibi ilə əlaqə kəsildi. Səhifəni yeniləyin.'; render();
         }
       });
-    } else if (d.type === 'state') { state = d.state; render(); }
+    } else if (d.type === 'state' && !(state?.v >= d.state.v)) { state = d.state; render(); }
   });
 }
 
