@@ -88,14 +88,17 @@
   </section>
 </main>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const PREFIX = 'rusruleti-v1-';
+// Players talk through a public relay: phones on mobile data usually cannot reach each other directly.
+const RELAY = 'wss://broker.emqx.io:8084/mqtt';
+const PING = 3000, LOST = 45000;   // generous: a phone pauses the page while its owner is in another app
 
-let peer, hostConn, isHost = false, myId = 0, code = '';
+let client, isHost = false, myId = null, code = '';
+const pid = Math.random().toString(36).slice(2, 12);
 let state = null;          // what everyone sees
-const conns = new Map();   // host: player id -> connection
+const guests = new Map();  // host: relay id -> { id, seen }
 let bullet = 0, chamber = 0, nextId = 1;  // host only: never sent to guests
 
 // ---------- the cylinder ----------
@@ -173,12 +176,11 @@ function act(id, action) {
 function event(kind) { state.event = { kind, n: (state.event?.n || 0) + 1 }; }
 
 function broadcast() {
-  conns.forEach(c => c.send({ type:'state', state }));
+  publish('down', { type:'state', state });
   render();
 }
 
 function leave(id) {
-  conns.delete(id);
   const p = state.players.find(x => x.id === id);
   if (!p) return;
   if (state.phase === 'playing') {
@@ -193,69 +195,109 @@ function leave(id) {
 }
 
 // ---------- network ----------
+const topic = way => `rusruleti/v2/${code}/${way}`;
+const publish = (way, data) => client.publish(topic(way), JSON.stringify(data));
+const myName = () => $('name').value.trim().slice(0, 14) || 'Oyunçu';
+
 function fail(text) {
   $('err').textContent = text;
   $('create').disabled = $('join').disabled = false;
-  peer?.destroy();
+  client?.end(true);
 }
 
-function myName() { return $('name').value.trim().slice(0, 14) || 'Oyunçu'; }
+// Connects, listens on one direction of the room and calls ready() on every (re)connection.
+function connect(listen, ready, handle) {
+  $('create').disabled = $('join').disabled = true;
+  client = mqtt.connect(RELAY, { reconnectPeriod: 2000, connectTimeout: 10000 });
+  const slow = setTimeout(() => fail('Bağlantı alınmadı, yenidən yoxlayın.'), 20000);
+  client.on('connect', () => client.subscribe(topic(listen), () => { clearTimeout(slow); ready(); }));
+  client.on('message', (_, raw) => {
+    let d;
+    try { d = JSON.parse(raw); } catch { return; }
+    if (d) handle(d);
+  });
+}
+
+// Runs every few seconds; after the page was asleep, silence is forgiven instead of counted.
+function every(check) {
+  let last = Date.now();
+  setInterval(() => {
+    const now = Date.now(), slept = now - last > PING * 3;
+    last = now;
+    check(now, slept);
+  }, PING);
+}
 
 function create() {
-  $('create').disabled = $('join').disabled = true;
   $('err').textContent = 'Otaq yaradılır…';
   code = Array.from({length:5}, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
-  peer = new Peer(PREFIX + code);
-  peer.on('error', () => fail('Bağlantı alınmadı, yenidən yoxlayın.'));
-  peer.on('open', () => {
-    isHost = true;
+  isHost = true; myId = 0;
+  connect('up', () => {
+    if (state) return broadcast();
     state = { phase:'lobby', players:[{ id:0, name:myName(), alive:true, pass:true }], turn:0, msg:'Dostlarınızı dəvət edin.' };
     showRoom();
-  });
-  peer.on('connection', c => {
-    let id = null;
-    c.on('data', d => {
-      if (id === null && d?.type === 'hello') {
-        if (state.phase === 'playing' || state.players.length >= 4) {
-          c.send({ type:'full' }); return;
-        }
-        id = nextId++;
-        conns.set(id, c);
-        state.players.push({ id, name:String(d.name).slice(0, 14) || 'Oyunçu', alive:true, pass:true });
-        state.msg = `${state.players.at(-1).name} qoşuldu.`;
-        c.send({ type:'welcome', id });
-        broadcast();
-      } else if (id !== null && d?.type === 'act') act(id, d.action);
+    every((now, slept) => {
+      publish('down', { type:'ping' });
+      guests.forEach((g, key) => {
+        if (slept) g.seen = now;
+        else if (now - g.seen > LOST) { guests.delete(key); leave(g.id); }
+      });
     });
-    c.on('close', () => { if (id !== null) leave(id); });
+  }, d => {
+    let g = guests.get(d.pid);
+    if (g) g.seen = Date.now();
+    if (d.type === 'hello') {
+      if (!g) {
+        if (state.phase === 'playing' || state.players.length >= 4) return void publish('down', { type:'full', to:d.pid });
+        const id = nextId++, name = String(d.name).slice(0, 14) || 'Oyunçu';
+        guests.set(d.pid, g = { id, seen: Date.now() });
+        state.players.push({ id, name, alive:true, pass:true });
+        state.msg = `${name} qoşuldu.`;
+      }
+      publish('down', { type:'welcome', to:d.pid, id:g.id });
+      broadcast();
+    } else if (g && d.type === 'act') act(g.id, d.action);
   });
 }
 
 function join() {
   code = $('code').value.trim().toUpperCase();
   if (code.length !== 5) return void ($('err').textContent = 'Otaq kodu 5 simvoldur.');
-  $('create').disabled = $('join').disabled = true;
   $('err').textContent = 'Qoşulur…';
-  peer = new Peer();
-  peer.on('error', () => fail('Otaq tapılmadı.'));
-  peer.on('open', () => {
-    hostConn = peer.connect(PREFIX + code, { reliable:true });
-    hostConn.on('open', () => hostConn.send({ type:'hello', name:myName() }));
-    hostConn.on('data', d => {
-      if (d.type === 'full') fail('Otaq doludur və ya oyun artıq başlayıb.');
-      else if (d.type === 'welcome') { myId = d.id; showRoom(); }
-      else if (d.type === 'state') { state = d.state; render(); }
-    });
-    hostConn.on('close', () => {
-      if (!state) return;
-      state.phase = 'closed'; state.msg = 'Otaq sahibi çıxdı. Səhifəni yeniləyin.'; render();
-    });
+  const hello = () => publish('up', { type:'hello', pid, name:myName() });
+  let heard = Date.now(), retry;
+  connect('down', () => {
+    hello();
+    if (myId !== null || retry) return;
+    // The host may be in another app just now, so keep knocking for a while.
+    const since = Date.now();
+    retry = setInterval(() => {
+      if (myId !== null) clearInterval(retry);
+      else if (Date.now() - since > 40000) {
+        clearInterval(retry); retry = null;
+        fail('Otaq tapılmadı. Kodu yoxlayın; otaq sahibinin səhifəsi açıq olmalıdır.');
+      } else hello();
+    }, 2000);
+  }, d => {
+    if (d.to && d.to !== pid) return;
+    heard = Date.now();
+    if (d.type === 'full' && myId === null) fail('Otaq doludur və ya oyun artıq başlayıb.');
+    else if (d.type === 'welcome' && myId === null) {
+      myId = d.id; showRoom();
+      every((now, slept) => {
+        publish('up', { type:'ping', pid });
+        if (slept) heard = now;
+        else if (now - heard > LOST && state) {
+          state.phase = 'closed'; state.msg = 'Otaq sahibi ilə əlaqə kəsildi. Səhifəni yeniləyin.'; render();
+        }
+      });
+    } else if (d.type === 'state') { state = d.state; render(); }
   });
 }
 
 function send(action) {
   if (isHost) act(0, action);
-  else hostConn.send({ type:'act', action });
+  else publish('up', { type:'act', pid, action });
 }
 
 // ---------- screen ----------
